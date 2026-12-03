@@ -38,11 +38,14 @@ NO_RELEASE_OUTPUTS = [
 ]
 
 
-def release_gate_args(base_ref: str | None = "v1.0.0") -> SimpleNamespace:
+def release_gate_args(
+    base_ref: str | None = "v1.0.0",
+    strategy: str = release_gate.ANALYSIS_STRATEGY_ALL_COMMITS,
+) -> SimpleNamespace:
     return SimpleNamespace(
         base_ref=base_ref,
         patterns=[r"^src/"],
-        strategy=release_gate.ANALYSIS_STRATEGY_ALL_COMMITS,
+        strategy=strategy,
     )
 
 
@@ -312,20 +315,52 @@ class ReleaseGateTests(unittest.TestCase):
         self.assertEqual(write_output_mock.call_args_list, NO_RELEASE_OUTPUTS)
         self.assertNotIn("::warning", output.getvalue())
 
-    def test_list_added_changesets_skips_git_without_base_or_full_history(
-        self,
-    ) -> None:
+    def test_list_added_changesets_skips_git_without_a_base_tag(self) -> None:
         with mock.patch.object(release_gate, "run_capture") as run_capture_mock:
             without_base = release_gate.list_added_changesets(
                 None, release_gate.ANALYSIS_STRATEGY_ALL_COMMITS
             )
-            last_commit_only = release_gate.list_added_changesets(
-                "v1.0.0", release_gate.ANALYSIS_STRATEGY_LAST_COMMIT
-            )
 
         self.assertEqual(without_base, [])
-        self.assertEqual(last_commit_only, [])
         run_capture_mock.assert_not_called()
+
+    def test_list_added_changesets_reads_only_the_last_commit(self) -> None:
+        with mock.patch.object(
+            release_gate,
+            "run_capture",
+            return_value=".changeset/README.md\n.changeset/a.md",
+        ) as run_capture_mock:
+            added_changesets = release_gate.list_added_changesets(
+                None, release_gate.ANALYSIS_STRATEGY_LAST_COMMIT
+            )
+
+        self.assertEqual(added_changesets, [".changeset/a.md"])
+        run_capture_mock.assert_called_once_with(
+            [
+                "git",
+                "diff-tree",
+                "--no-commit-id",
+                "--name-only",
+                "-r",
+                "--diff-filter=A",
+                "--root",
+                "--diff-merges=first-parent",
+                "HEAD",
+            ],
+            allow_fail=True,
+        )
+
+    def test_list_added_changesets_degrades_on_git_errors(self) -> None:
+        for strategy in sorted(release_gate.VALID_ANALYSIS_STRATEGIES):
+            with (
+                self.subTest(strategy=strategy),
+                mock.patch.object(
+                    release_gate, "run_capture", side_effect=RuntimeError("bad ref")
+                ),
+            ):
+                self.assertEqual(
+                    release_gate.list_added_changesets("v1.0.0", strategy), []
+                )
 
     def test_list_added_changesets_requests_added_files_only(self) -> None:
         with mock.patch.object(
@@ -397,6 +432,8 @@ class ReleaseSkipWarningTests(unittest.TestCase):
         warning = release_gate.build_release_skip_warning(commits, False, "v1.0.0", [])
 
         assert warning is not None
+        title, warning = warning
+        self.assertEqual(title, "Release gate skipped ticket-keyed commits")
         self.assertIn("since v1.0.0", warning)
         for number in range(1, 6):
             self.assertIn(f"- ASMA-{number} Change {number}", warning)
@@ -412,8 +449,22 @@ class ReleaseSkipWarningTests(unittest.TestCase):
         )
 
         assert warning is not None
+        title, warning = warning
+        self.assertEqual(
+            title, "Release gate skipped a release with pending changesets"
+        )
         self.assertIn("Pending changesets: .changeset/a.md, .changeset/b.md", warning)
         self.assertNotIn("Ticket-keyed", warning)
+
+    def test_keyed_commits_with_changesets_use_the_keyed_title(self) -> None:
+        warning = release_gate.build_release_skip_warning(
+            ["ASMA-1 Fix the thing"], False, "v1.0.0", [".changeset/a.md"]
+        )
+
+        assert warning is not None
+        title, warning = warning
+        self.assertEqual(title, "Release gate skipped ticket-keyed commits")
+        self.assertIn("Pending changesets: .changeset/a.md", warning)
 
     def test_warning_annotation_escapes_workflow_command_values(self) -> None:
         annotation = release_gate.format_warning_annotation(
@@ -463,7 +514,9 @@ class ReleaseGateGitRepoTests(unittest.TestCase):
         subprocess.run(["git", "add", *files], cwd=self.repo_path, check=True)
         subprocess.run(["git", "commit", "-m", message], cwd=self.repo_path, check=True)
 
-    def run_release_gate(self) -> tuple[dict[str, str], str]:
+    def run_release_gate(
+        self, strategy: str = release_gate.ANALYSIS_STRATEGY_ALL_COMMITS
+    ) -> tuple[dict[str, str], str]:
         outputs: dict[str, str] = {}
         stdout = StringIO()
         with (
@@ -474,7 +527,9 @@ class ReleaseGateGitRepoTests(unittest.TestCase):
             ),
             mock.patch("sys.stdout", new=stdout),
         ):
-            release_gate.cmd_release_gate(release_gate_args(base_ref=None))
+            release_gate.cmd_release_gate(
+                release_gate_args(base_ref=None, strategy=strategy)
+            )
         return outputs, stdout.getvalue()
 
     def assert_no_release(self, outputs: dict[str, str]) -> None:
@@ -533,8 +588,90 @@ class ReleaseGateGitRepoTests(unittest.TestCase):
         outputs, stdout = self.run_release_gate()
 
         self.assert_no_release(outputs)
-        self.assertIn("::warning", stdout)
+        self.assertIn(
+            "::warning title=Release gate skipped ticket-keyed commits::", stdout
+        )
         self.assertIn("Pending changesets: .changeset/a.md", stdout)
+
+    def test_last_commit_only_names_changeset_added_by_the_last_commit(
+        self,
+    ) -> None:
+        subprocess.run(["git", "tag", "v1.0.0"], cwd=self.repo_path, check=True)
+        self.commit_files("Add old changeset", {".changeset/old.md": "old\n"})
+        self.commit_files("Update stuff", {".changeset/a.md": "new\n"})
+
+        outputs, stdout = self.run_release_gate(
+            release_gate.ANALYSIS_STRATEGY_LAST_COMMIT
+        )
+
+        self.assert_no_release(outputs)
+        self.assertIn(
+            "::warning title=Release gate skipped a release with pending changesets::",
+            stdout,
+        )
+        self.assertIn("Pending changesets: .changeset/a.md%0A", stdout)
+        self.assertNotIn("old.md", stdout)
+
+    def test_last_commit_only_names_changeset_brought_in_by_a_merge(self) -> None:
+        subprocess.run(["git", "tag", "v1.0.0"], cwd=self.repo_path, check=True)
+        subprocess.run(
+            ["git", "checkout", "-q", "-b", "x/y"], cwd=self.repo_path, check=True
+        )
+        self.commit_files("Add changeset", {".changeset/a.md": "branch\n"})
+        subprocess.run(
+            ["git", "checkout", "-q", "main"], cwd=self.repo_path, check=True
+        )
+        self.commit_files("Add main changeset", {".changeset/main.md": "main\n"})
+        subprocess.run(
+            [
+                "git",
+                "merge",
+                "-q",
+                "--no-ff",
+                "-m",
+                "Merge pull request #42 from x/y",
+                "x/y",
+            ],
+            cwd=self.repo_path,
+            check=True,
+        )
+
+        outputs, stdout = self.run_release_gate(
+            release_gate.ANALYSIS_STRATEGY_LAST_COMMIT
+        )
+
+        self.assert_no_release(outputs)
+        self.assertIn(
+            "::warning title=Release gate skipped a release with pending changesets::",
+            stdout,
+        )
+        self.assertIn("Pending changesets: .changeset/a.md%0A", stdout)
+        self.assertNotIn("main.md", stdout)
+
+    def test_last_commit_only_names_changeset_added_by_a_root_commit(self) -> None:
+        solo_path = self.repo_path / "solo"
+        for command in (
+            ["git", "init", "-q", "-b", "main", str(solo_path)],
+            ["git", "-C", str(solo_path), "config", "user.name", "Test User"],
+            ["git", "-C", str(solo_path), "config", "user.email", "test@example.com"],
+        ):
+            subprocess.run(command, check=True)
+        os.chdir(solo_path)
+        self.repo_path = solo_path
+        self.commit_files("Add changeset", {".changeset/a.md": "first\n"})
+
+        outputs, stdout = self.run_release_gate(
+            release_gate.ANALYSIS_STRATEGY_LAST_COMMIT
+        )
+
+        self.assertEqual(outputs["base_ref"], "")
+        self.assertEqual(outputs["should_publish"], "false")
+        self.assertEqual(outputs["should_continue"], "false")
+        self.assertIn(
+            "::warning title=Release gate skipped a release with pending changesets::",
+            stdout,
+        )
+        self.assertIn("Pending changesets: .changeset/a.md%0A", stdout)
 
     def test_release_gate_ignores_changesets_added_before_the_tag(self) -> None:
         self.commit_files(

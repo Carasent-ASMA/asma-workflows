@@ -209,19 +209,25 @@ Examples with the current policy:
 #### Skip warning
 
 When the gate stops without a release, it prints one GitHub Actions warning
-annotation (`::warning title=Release gate skipped ticket-keyed commits::…`) if a
-release was probably intended:
+annotation (`::warning title=…::…`) if a release was probably intended:
 
 - an analysed commit subject starts with a ticket key (`^ASMA-\d+\s`), or
-- with `all_commits_since_last_stable_tag` and a stable tag, a `.changeset/*.md`
-  file other than `.changeset/README.md` was added since that tag.
+- a `.changeset/*.md` file other than `.changeset/README.md` was added: by the
+  last commit with `last_commit_only` (a merge counts against its first
+  parent), or since the stable tag with `all_commits_since_last_stable_tag`.
 
-The warning lists at most five keyed subjects (then "and N more"), names the
+The changeset hint needs a stable base tag for `all_commits_since_last_stable_tag`:
+without one every changeset in history would count (188 stale ones in
+asma-ui-core), so the warning would never go away.
+
+The title is `Release gate skipped ticket-keyed commits` when keyed subjects
+exist, otherwise `Release gate skipped a release with pending changesets`. The
+warning lists at most five keyed subjects (then "and N more"), names the
 pending changesets and points to the remedy: a conventional subject such as
 `fix: ASMA-1234 <Summary>` (what `asma git commit` writes) or `--force-release`.
 No warning appears when the gate releases, when there are no commits, or when a
 commit carries `[skip build]`. The warning never changes the outputs, the bump
-decision or the exit code, and a failing `git diff` simply drops the changeset
+decision or the exit code, and a failing git command simply drops the changeset
 hint. The release path runs no extra git command.
 
 ### 2. Version Resolution
