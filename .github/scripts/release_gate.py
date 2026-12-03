@@ -199,12 +199,17 @@ def find_ticket_keyed_subjects(commits: list[str]) -> list[str]:
 def list_added_changesets(base_ref: str | None, strategy: str) -> list[str]:
     """List changeset files added by the analysed commits.
 
-    `last_commit_only` reads the last commit (a merge against its first parent, a
-    root commit against the empty tree); `all_commits_since_last_stable_tag`
-    reads the range since the base tag. Any git failure (shallow clone, missing
-    base object) yields an empty list so the hint can never fail the gate.
+    With `all_commits_since_last_stable_tag` and a stable base tag, read the range
+    since that tag. Otherwise (`last_commit_only`, or no stable tag yet) read the
+    last commit only: a merge against its first parent, a root commit against the
+    empty tree. Without a tag the whole history would count every historical,
+    unconsumed changeset and the hint would never go away. Any git failure
+    (shallow clone, missing base object) yields an empty list so the hint can
+    never fail the gate.
     """
-    if strategy == ANALYSIS_STRATEGY_LAST_COMMIT:
+    if strategy == ANALYSIS_STRATEGY_ALL_COMMITS and base_ref is not None:
+        command = ["git", "diff", "--name-only", "--diff-filter=A", f"{base_ref}..HEAD"]
+    else:
         # Not `-m --first-parent`: diff-tree ignores --first-parent, so -m would
         # also name files the merged-into side added. Git before 2.31 rejects
         # --diff-merges and the hint degrades to an empty list.
@@ -219,12 +224,6 @@ def list_added_changesets(base_ref: str | None, strategy: str) -> list[str]:
             "--diff-merges=first-parent",
             "HEAD",
         ]
-    elif strategy == ANALYSIS_STRATEGY_ALL_COMMITS and base_ref is not None:
-        command = ["git", "diff", "--name-only", "--diff-filter=A", f"{base_ref}..HEAD"]
-    else:
-        # Without a stable base tag every changeset in history would count (188
-        # stale ones in asma-ui-core), turning the hint into permanent noise.
-        return []
 
     try:
         added_files_raw = run_capture(command, allow_fail=True)

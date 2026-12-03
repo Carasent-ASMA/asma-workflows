@@ -315,14 +315,31 @@ class ReleaseGateTests(unittest.TestCase):
         self.assertEqual(write_output_mock.call_args_list, NO_RELEASE_OUTPUTS)
         self.assertNotIn("::warning", output.getvalue())
 
-    def test_list_added_changesets_skips_git_without_a_base_tag(self) -> None:
-        with mock.patch.object(release_gate, "run_capture") as run_capture_mock:
+    def test_list_added_changesets_reads_last_commit_without_a_base_tag(
+        self,
+    ) -> None:
+        with mock.patch.object(
+            release_gate, "run_capture", return_value=".changeset/new-release.md"
+        ) as run_capture_mock:
             without_base = release_gate.list_added_changesets(
                 None, release_gate.ANALYSIS_STRATEGY_ALL_COMMITS
             )
 
-        self.assertEqual(without_base, [])
-        run_capture_mock.assert_not_called()
+        self.assertEqual(without_base, [".changeset/new-release.md"])
+        run_capture_mock.assert_called_once_with(
+            [
+                "git",
+                "diff-tree",
+                "--no-commit-id",
+                "--name-only",
+                "-r",
+                "--diff-filter=A",
+                "--root",
+                "--diff-merges=first-parent",
+                "HEAD",
+            ],
+            allow_fail=True,
+        )
 
     def test_list_added_changesets_reads_only_the_last_commit(self) -> None:
         with mock.patch.object(
@@ -481,6 +498,13 @@ class ReleaseSkipWarningTests(unittest.TestCase):
 
 class ReleaseGateGitRepoTests(unittest.TestCase):
     def setUp(self) -> None:
+        # Ignore the host's global and system git config so its hooks (for
+        # example a commit-msg validator) cannot reject the fixture commits.
+        git_env = mock.patch.dict(
+            os.environ, {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+        )
+        git_env.start()
+        self.addCleanup(git_env.stop)
         self.temp_dir = tempfile.TemporaryDirectory()
         self.repo_path = Path(self.temp_dir.name)
         self.previous_cwd = Path.cwd()
@@ -496,7 +520,7 @@ class ReleaseGateGitRepoTests(unittest.TestCase):
         (self.repo_path / "README.md").write_text("initial\n", encoding="utf-8")
         subprocess.run(["git", "add", "README.md"], cwd=self.repo_path, check=True)
         subprocess.run(
-            ["git", "commit", "-m", "chore: initial commit"],
+            ["git", "commit", "-m", "chore: Initial commit"],
             cwd=self.repo_path,
             check=True,
         )
@@ -675,7 +699,7 @@ class ReleaseGateGitRepoTests(unittest.TestCase):
 
     def test_release_gate_ignores_changesets_added_before_the_tag(self) -> None:
         self.commit_files(
-            "chore: add changesets",
+            "chore: Add changesets",
             {".changeset/a.md": "first\n", ".changeset/README.md": "first\n"},
         )
         subprocess.run(["git", "tag", "v1.0.0"], cwd=self.repo_path, check=True)
@@ -687,6 +711,49 @@ class ReleaseGateGitRepoTests(unittest.TestCase):
         outputs, stdout = self.run_release_gate()
 
         self.assert_no_release(outputs)
+        self.assertNotIn("::warning", stdout)
+
+    def use_fresh_repo(self) -> None:
+        """Switch to an empty repository without tags or commits."""
+        fresh_path = self.repo_path / "fresh"
+        for command in (
+            ["git", "init", "-q", "-b", "main", str(fresh_path)],
+            ["git", "-C", str(fresh_path), "config", "user.name", "Test User"],
+            ["git", "-C", str(fresh_path), "config", "user.email", "test@example.com"],
+        ):
+            subprocess.run(command, check=True)
+        os.chdir(fresh_path)
+        self.repo_path = fresh_path
+
+    def test_release_gate_names_first_release_changeset_without_a_tag(self) -> None:
+        self.use_fresh_repo()
+        self.commit_files(
+            "Add release notes",
+            {".changeset/new-release.md": "first\n", "README.md": "readme\n"},
+        )
+
+        outputs, stdout = self.run_release_gate()
+
+        self.assertEqual(outputs["base_ref"], "")
+        self.assertEqual(outputs["should_publish"], "false")
+        self.assertEqual(outputs["bump_type"], "none")
+        self.assertEqual(outputs["should_continue"], "false")
+        self.assertIn(
+            "::warning title=Release gate skipped a release with pending changesets::",
+            stdout,
+        )
+        self.assertIn("Pending changesets: .changeset/new-release.md%0A", stdout)
+
+    def test_release_gate_ignores_historical_changesets_without_a_tag(self) -> None:
+        self.use_fresh_repo()
+        self.commit_files("Add release notes", {".changeset/old.md": "old\n"})
+        self.commit_files("Update stuff", {"src/index.ts": "x\n"})
+
+        outputs, stdout = self.run_release_gate()
+
+        self.assertEqual(outputs["base_ref"], "")
+        self.assertEqual(outputs["should_publish"], "false")
+        self.assertEqual(outputs["should_continue"], "false")
         self.assertNotIn("::warning", stdout)
 
     def test_release_gate_ignores_added_changeset_readme(self) -> None:
@@ -712,7 +779,7 @@ class ReleaseGateGitRepoTests(unittest.TestCase):
         (src_dir / "index.ts").write_text("export const x = 1;\n", encoding="utf-8")
         subprocess.run(["git", "add", "src/index.ts"], cwd=self.repo_path, check=True)
         subprocess.run(
-            ["git", "commit", "-m", "feat: add source"],
+            ["git", "commit", "-m", "feat: Add source"],
             cwd=self.repo_path,
             check=True,
         )
@@ -727,7 +794,7 @@ class ReleaseGateGitRepoTests(unittest.TestCase):
         (src_dir / "index.ts").write_text("export const x = 1;\n", encoding="utf-8")
         subprocess.run(["git", "add", "src/index.ts"], cwd=self.repo_path, check=True)
         subprocess.run(
-            ["git", "commit", "-m", "feat: add source"],
+            ["git", "commit", "-m", "feat: Add source"],
             cwd=self.repo_path,
             check=True,
         )
@@ -742,7 +809,7 @@ class ReleaseGateGitRepoTests(unittest.TestCase):
         (src_dir / "index.ts").write_text("export const x = 1;\n", encoding="utf-8")
         subprocess.run(["git", "add", "src/index.ts"], cwd=self.repo_path, check=True)
         subprocess.run(
-            ["git", "commit", "-m", "feat: add source"],
+            ["git", "commit", "-m", "feat: Add source"],
             cwd=self.repo_path,
             check=True,
         )
@@ -752,7 +819,7 @@ class ReleaseGateGitRepoTests(unittest.TestCase):
             None,
         )
 
-        self.assertEqual(commits, ["feat: add source", "chore: initial commit"])
+        self.assertEqual(commits, ["feat: Add source", "chore: Initial commit"])
 
 
 if __name__ == "__main__":

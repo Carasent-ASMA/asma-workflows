@@ -212,13 +212,15 @@ When the gate stops without a release, it prints one GitHub Actions warning
 annotation (`::warning title=…::…`) if a release was probably intended:
 
 - an analysed commit subject starts with a ticket key (`^ASMA-\d+\s`), or
-- a `.changeset/*.md` file other than `.changeset/README.md` was added: by the
-  last commit with `last_commit_only` (a merge counts against its first
-  parent), or since the stable tag with `all_commits_since_last_stable_tag`.
+- a `.changeset/*.md` file other than `.changeset/README.md` was added: since
+  the stable tag with `all_commits_since_last_stable_tag`, otherwise by the
+  last commit (with `last_commit_only`, or before the first stable tag).
 
-The changeset hint needs a stable base tag for `all_commits_since_last_stable_tag`:
-without one every changeset in history would count (188 stale ones in
-asma-ui-core), so the warning would never go away.
+The last commit counts a merge against its first parent and a root commit
+against the empty tree. Before the first stable tag only the last commit is
+read, so a first-release changeset is still named while the hundreds of
+unconsumed changesets in older history never turn the hint into permanent
+noise.
 
 The title is `Release gate skipped ticket-keyed commits` when keyed subjects
 exist, otherwise `Release gate skipped a release with pending changesets`. The
