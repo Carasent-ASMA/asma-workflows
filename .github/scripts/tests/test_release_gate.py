@@ -26,6 +26,25 @@ def load_module() -> ModuleType:
 
 release_gate = load_module()
 
+NO_RELEASE_OUTPUTS = [
+    mock.call("base_ref", "v1.0.0"),
+    mock.call("changed", "false"),
+    mock.call("code_changed", "false"),
+    mock.call("changed_files", ""),
+    mock.call("analysis_strategy", release_gate.ANALYSIS_STRATEGY_ALL_COMMITS),
+    mock.call("should_publish", "false"),
+    mock.call("bump_type", "none"),
+    mock.call("should_continue", "false"),
+]
+
+
+def release_gate_args(base_ref: str | None = "v1.0.0") -> SimpleNamespace:
+    return SimpleNamespace(
+        base_ref=base_ref,
+        patterns=[r"^src/"],
+        strategy=release_gate.ANALYSIS_STRATEGY_ALL_COMMITS,
+    )
+
 
 class ReleaseGateTests(unittest.TestCase):
     def test_style_text_returns_plain_text_when_color_disabled(self) -> None:
@@ -143,19 +162,23 @@ class ReleaseGateTests(unittest.TestCase):
             strategy=release_gate.ANALYSIS_STRATEGY_ALL_COMMITS,
         )
 
+        output = StringIO()
         with (
             mock.patch.object(
                 release_gate,
                 "load_commit_messages",
                 return_value=["Update release docs"],
             ),
+            mock.patch.object(release_gate, "list_added_changesets", return_value=[]),
             mock.patch.object(release_gate, "write_output") as write_output_mock,
+            mock.patch("sys.stdout", new=output),
         ):
             release_gate.cmd_release_gate(args)
 
         write_output_mock.assert_any_call("code_changed", "false")
         write_output_mock.assert_any_call("should_publish", "false")
         write_output_mock.assert_any_call("should_continue", "false")
+        self.assertNotIn("::warning", output.getvalue())
 
     def test_release_gate_sets_should_continue_for_release_changes(self) -> None:
         args = SimpleNamespace(
@@ -224,6 +247,186 @@ class ReleaseGateTests(unittest.TestCase):
         write_output_mock.assert_any_call("bump_type", "patch")
         write_output_mock.assert_any_call("should_continue", "true")
 
+    def test_release_gate_warns_on_keyed_commit_without_changing_outputs(
+        self,
+    ) -> None:
+        output = StringIO()
+        with (
+            mock.patch.object(
+                release_gate,
+                "load_commit_messages",
+                return_value=["ASMA-1234 Fix the thing"],
+            ),
+            mock.patch.object(release_gate, "list_added_changesets", return_value=[]),
+            mock.patch.object(release_gate, "write_output") as write_output_mock,
+            mock.patch.object(
+                release_gate, "supports_color_output", return_value=False
+            ),
+            mock.patch("sys.stdout", new=output),
+        ):
+            release_gate.cmd_release_gate(release_gate_args())
+
+        self.assertEqual(write_output_mock.call_args_list, NO_RELEASE_OUTPUTS)
+        self.assertIn(
+            "::warning title=Release gate skipped ticket-keyed commits::",
+            output.getvalue(),
+        )
+        self.assertIn("- ASMA-1234 Fix the thing", output.getvalue())
+
+    def test_release_gate_release_path_skips_changeset_lookup(self) -> None:
+        output = StringIO()
+        with (
+            mock.patch.object(
+                release_gate,
+                "load_commit_messages",
+                return_value=["ASMA-1234 Fix the thing\n\n--force-release"],
+            ),
+            mock.patch.object(
+                release_gate, "list_added_changesets"
+            ) as list_added_changesets_mock,
+            mock.patch.object(release_gate, "write_output"),
+            mock.patch("sys.stdout", new=output),
+        ):
+            release_gate.cmd_release_gate(release_gate_args())
+
+        list_added_changesets_mock.assert_not_called()
+        self.assertNotIn("::warning", output.getvalue())
+
+    def test_release_gate_degrades_to_no_warning_when_git_diff_fails(self) -> None:
+        output = StringIO()
+        with (
+            mock.patch.object(
+                release_gate, "load_commit_messages", return_value=["Update stuff"]
+            ),
+            mock.patch.object(
+                release_gate,
+                "run_capture",
+                side_effect=RuntimeError("Command failed: git diff"),
+            ) as run_capture_mock,
+            mock.patch.object(release_gate, "write_output") as write_output_mock,
+            mock.patch("sys.stdout", new=output),
+        ):
+            release_gate.cmd_release_gate(release_gate_args())
+
+        run_capture_mock.assert_called_once()
+        self.assertEqual(write_output_mock.call_args_list, NO_RELEASE_OUTPUTS)
+        self.assertNotIn("::warning", output.getvalue())
+
+    def test_list_added_changesets_skips_git_without_base_or_full_history(
+        self,
+    ) -> None:
+        with mock.patch.object(release_gate, "run_capture") as run_capture_mock:
+            without_base = release_gate.list_added_changesets(
+                None, release_gate.ANALYSIS_STRATEGY_ALL_COMMITS
+            )
+            last_commit_only = release_gate.list_added_changesets(
+                "v1.0.0", release_gate.ANALYSIS_STRATEGY_LAST_COMMIT
+            )
+
+        self.assertEqual(without_base, [])
+        self.assertEqual(last_commit_only, [])
+        run_capture_mock.assert_not_called()
+
+    def test_list_added_changesets_requests_added_files_only(self) -> None:
+        with mock.patch.object(
+            release_gate,
+            "run_capture",
+            return_value=".changeset/README.md\n.changeset/a.md\n"
+            ".changeset/config.json\nsrc/index.ts",
+        ) as run_capture_mock:
+            added_changesets = release_gate.list_added_changesets(
+                "v1.0.0", release_gate.ANALYSIS_STRATEGY_ALL_COMMITS
+            )
+
+        self.assertEqual(added_changesets, [".changeset/a.md"])
+        run_capture_mock.assert_called_once_with(
+            ["git", "diff", "--name-only", "--diff-filter=A", "v1.0.0..HEAD"],
+            allow_fail=True,
+        )
+
+
+class ReleaseSkipWarningTests(unittest.TestCase):
+    def test_keyed_and_conventional_commits_do_not_warn(self) -> None:
+        commits = ["ASMA-1 Fix the thing", "fix: ASMA-2 Fix the other thing"]
+        bump_type, should_publish = release_gate.determine_bump_type(commits)
+
+        warning = release_gate.build_release_skip_warning(
+            commits, should_publish, "v1.0.0", []
+        )
+
+        self.assertEqual(bump_type, "patch")
+        self.assertIsNone(warning)
+
+    def test_published_release_never_warns(self) -> None:
+        warning = release_gate.build_release_skip_warning(
+            ["ASMA-1 Fix the thing"], True, "v1.0.0", [".changeset/a.md"]
+        )
+
+        self.assertIsNone(warning)
+
+    def test_no_commits_do_not_warn(self) -> None:
+        warning = release_gate.build_release_skip_warning(
+            [], False, "v1.0.0", [".changeset/a.md"]
+        )
+
+        self.assertIsNone(warning)
+
+    def test_key_in_the_middle_of_the_subject_does_not_warn(self) -> None:
+        warning = release_gate.build_release_skip_warning(
+            ["Update ASMA-1 notes", "Update stuff\n\nASMA-2 Fix the thing"],
+            False,
+            "v1.0.0",
+            [],
+        )
+
+        self.assertIsNone(warning)
+
+    def test_skip_build_marker_does_not_warn(self) -> None:
+        warning = release_gate.build_release_skip_warning(
+            ["ASMA-1 Fix the thing", "Update stuff\n\n[skip build]"],
+            False,
+            "v1.0.0",
+            [".changeset/a.md"],
+        )
+
+        self.assertIsNone(warning)
+
+    def test_warning_lists_five_subjects_and_counts_the_rest(self) -> None:
+        commits = [f"ASMA-{number} Change {number}\n\nbody" for number in range(1, 8)]
+
+        warning = release_gate.build_release_skip_warning(commits, False, "v1.0.0", [])
+
+        assert warning is not None
+        self.assertIn("since v1.0.0", warning)
+        for number in range(1, 6):
+            self.assertIn(f"- ASMA-{number} Change {number}", warning)
+        self.assertNotIn("ASMA-6 Change 6", warning)
+        self.assertIn("- and 2 more", warning)
+        self.assertNotIn("body", warning)
+        self.assertIn("fix: ASMA-1234 <Summary>", warning)
+        self.assertIn("--force-release", warning)
+
+    def test_pending_changesets_alone_warn(self) -> None:
+        warning = release_gate.build_release_skip_warning(
+            ["Update stuff"], False, "v1.0.0", [".changeset/a.md", ".changeset/b.md"]
+        )
+
+        assert warning is not None
+        self.assertIn("Pending changesets: .changeset/a.md, .changeset/b.md", warning)
+        self.assertNotIn("Ticket-keyed", warning)
+
+    def test_warning_annotation_escapes_workflow_command_values(self) -> None:
+        annotation = release_gate.format_warning_annotation(
+            "Gate: skipped, 100%", "50% done\r\nnext: line"
+        )
+
+        self.assertEqual(
+            annotation,
+            "::warning title=Gate%3A skipped%2C 100%25::50%25 done%0D%0Anext: line",
+        )
+        self.assertNotIn("\n", annotation)
+        self.assertNotIn("\033", annotation)
+
 
 class ReleaseGateGitRepoTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -251,6 +454,119 @@ class ReleaseGateGitRepoTests(unittest.TestCase):
     def tearDown(self) -> None:
         os.chdir(self.previous_cwd)
         self.temp_dir.cleanup()
+
+    def commit_files(self, message: str, files: dict[str, str]) -> None:
+        for relative_path, content in files.items():
+            file_path = self.repo_path / relative_path
+            file_path.parent.mkdir(parents=True, exist_ok=True)
+            file_path.write_text(content, encoding="utf-8")
+        subprocess.run(["git", "add", *files], cwd=self.repo_path, check=True)
+        subprocess.run(["git", "commit", "-m", message], cwd=self.repo_path, check=True)
+
+    def run_release_gate(self) -> tuple[dict[str, str], str]:
+        outputs: dict[str, str] = {}
+        stdout = StringIO()
+        with (
+            mock.patch.object(
+                release_gate,
+                "write_output",
+                side_effect=lambda key, value: outputs.__setitem__(key, value),
+            ),
+            mock.patch("sys.stdout", new=stdout),
+        ):
+            release_gate.cmd_release_gate(release_gate_args(base_ref=None))
+        return outputs, stdout.getvalue()
+
+    def assert_no_release(self, outputs: dict[str, str]) -> None:
+        self.assertEqual(outputs["base_ref"], "v1.0.0")
+        self.assertEqual(outputs["should_publish"], "false")
+        self.assertEqual(outputs["bump_type"], "none")
+        self.assertEqual(outputs["should_continue"], "false")
+
+    def test_release_gate_warns_on_single_keyed_commit(self) -> None:
+        subprocess.run(["git", "tag", "v1.0.0"], cwd=self.repo_path, check=True)
+        self.commit_files("ASMA-1234 Fix the thing", {"src/index.ts": "fix\n"})
+
+        outputs, stdout = self.run_release_gate()
+
+        self.assert_no_release(outputs)
+        self.assertIn(
+            "::warning title=Release gate skipped ticket-keyed commits::", stdout
+        )
+        self.assertIn("since v1.0.0", stdout)
+        self.assertIn("- ASMA-1234 Fix the thing", stdout)
+        self.assertNotIn("Pending changesets", stdout)
+
+    def test_release_gate_keyed_commit_with_force_release_publishes_patch(
+        self,
+    ) -> None:
+        subprocess.run(["git", "tag", "v1.0.0"], cwd=self.repo_path, check=True)
+        self.commit_files(
+            "ASMA-1234 Fix the thing\n\n--force-release", {"src/index.ts": "fix\n"}
+        )
+
+        outputs, stdout = self.run_release_gate()
+
+        self.assertEqual(outputs["should_publish"], "true")
+        self.assertEqual(outputs["bump_type"], "patch")
+        self.assertEqual(outputs["should_continue"], "true")
+        self.assertNotIn("::warning", stdout)
+
+    def test_release_gate_conventional_keyed_commit_publishes_patch(self) -> None:
+        subprocess.run(["git", "tag", "v1.0.0"], cwd=self.repo_path, check=True)
+        self.commit_files("fix: ASMA-1234 Fix the thing", {"src/index.ts": "fix\n"})
+
+        outputs, stdout = self.run_release_gate()
+
+        self.assertEqual(outputs["should_publish"], "true")
+        self.assertEqual(outputs["bump_type"], "patch")
+        self.assertEqual(outputs["should_continue"], "true")
+        self.assertNotIn("::warning", stdout)
+
+    def test_release_gate_names_changeset_added_by_keyed_commit(self) -> None:
+        subprocess.run(["git", "tag", "v1.0.0"], cwd=self.repo_path, check=True)
+        self.commit_files(
+            "ASMA-1234 Fix the thing",
+            {".changeset/a.md": "---\n---\n\nFix the thing\n"},
+        )
+
+        outputs, stdout = self.run_release_gate()
+
+        self.assert_no_release(outputs)
+        self.assertIn("::warning", stdout)
+        self.assertIn("Pending changesets: .changeset/a.md", stdout)
+
+    def test_release_gate_ignores_changesets_added_before_the_tag(self) -> None:
+        self.commit_files(
+            "chore: add changesets",
+            {".changeset/a.md": "first\n", ".changeset/README.md": "first\n"},
+        )
+        subprocess.run(["git", "tag", "v1.0.0"], cwd=self.repo_path, check=True)
+        self.commit_files(
+            "Update stuff",
+            {".changeset/a.md": "second\n", ".changeset/README.md": "second\n"},
+        )
+
+        outputs, stdout = self.run_release_gate()
+
+        self.assert_no_release(outputs)
+        self.assertNotIn("::warning", stdout)
+
+    def test_release_gate_ignores_added_changeset_readme(self) -> None:
+        subprocess.run(["git", "tag", "v1.0.0"], cwd=self.repo_path, check=True)
+        self.commit_files("Update stuff", {".changeset/README.md": "readme\n"})
+
+        outputs, stdout = self.run_release_gate()
+
+        self.assert_no_release(outputs)
+        self.assertNotIn("::warning", stdout)
+
+    def test_list_added_changesets_returns_empty_for_unknown_base(self) -> None:
+        added_changesets = release_gate.list_added_changesets(
+            "v9.9.9", release_gate.ANALYSIS_STRATEGY_ALL_COMMITS
+        )
+
+        self.assertEqual(added_changesets, [])
 
     def test_list_changed_files_uses_base_ref(self) -> None:
         subprocess.run(["git", "tag", "v1.0.0"], cwd=self.repo_path, check=True)
