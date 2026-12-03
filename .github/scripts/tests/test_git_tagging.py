@@ -42,15 +42,34 @@ git_tagging_plan = load_module("git_tagging_plan", "git_tagging_plan.py")
 git_tagging_shared = load_module("git_tagging_shared", "git_tagging_shared.py")
 
 
+# Fixture commits, merges and checkouts run without hooks: `core.hooksPath=` on
+# the command line outranks a hooks path from any config file or the environment.
+GIT_WITHOUT_HOOKS = ["git", "-c", "core.hooksPath="]
+
+
+def isolate_git_config(test: unittest.TestCase) -> None:
+    """Hide the host's git config from fixture repositories for the rest of `test`.
+
+    Global and system config are ignored, and config injected through the
+    environment (`GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_*`,
+    `GIT_CONFIG_VALUE_*`) is removed. Repo-local config such as `user.name`
+    still applies. `patch.dict` restores the original environment afterwards.
+    """
+    git_env = mock.patch.dict(
+        os.environ, {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+    )
+    git_env.start()
+    test.addCleanup(git_env.stop)
+    for key in list(os.environ):
+        if key in {"GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"} or key.startswith(
+            ("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")
+        ):
+            del os.environ[key]
+
+
 class GitRepoTestCase(unittest.TestCase):
     def setUp(self) -> None:
-        # Ignore the host's global and system git config so its hooks (for
-        # example a commit-msg validator) cannot reject the fixture commits.
-        git_env = mock.patch.dict(
-            os.environ, {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
-        )
-        git_env.start()
-        self.addCleanup(git_env.stop)
+        isolate_git_config(self)
         self.temp_dir = tempfile.TemporaryDirectory()
         self.repo_path = Path(self.temp_dir.name)
         self.previous_cwd = Path.cwd()
@@ -66,7 +85,7 @@ class GitRepoTestCase(unittest.TestCase):
         (self.repo_path / "README.md").write_text("initial\n", encoding="utf-8")
         subprocess.run(["git", "add", "README.md"], cwd=self.repo_path, check=True)
         subprocess.run(
-            ["git", "commit", "-m", "chore: initial commit"],
+            [*GIT_WITHOUT_HOOKS, "commit", "-m", "chore: initial commit"],
             cwd=self.repo_path,
             check=True,
         )
@@ -79,7 +98,11 @@ class GitRepoTestCase(unittest.TestCase):
     def create_commit(self, message: str, filename: str, content: str) -> None:
         (self.repo_path / filename).write_text(content, encoding="utf-8")
         subprocess.run(["git", "add", filename], cwd=self.repo_path, check=True)
-        subprocess.run(["git", "commit", "-m", message], cwd=self.repo_path, check=True)
+        subprocess.run(
+            [*GIT_WITHOUT_HOOKS, "commit", "-m", message],
+            cwd=self.repo_path,
+            check=True,
+        )
 
 
 class GitTaggingTests(GitRepoTestCase):

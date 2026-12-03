@@ -496,15 +496,34 @@ class ReleaseSkipWarningTests(unittest.TestCase):
         self.assertNotIn("\033", annotation)
 
 
+# Fixture commits, merges and checkouts run without hooks: `core.hooksPath=` on
+# the command line outranks a hooks path from any config file or the environment.
+GIT_WITHOUT_HOOKS = ["git", "-c", "core.hooksPath="]
+
+
+def isolate_git_config(test: unittest.TestCase) -> None:
+    """Hide the host's git config from fixture repositories for the rest of `test`.
+
+    Global and system config are ignored, and config injected through the
+    environment (`GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_*`,
+    `GIT_CONFIG_VALUE_*`) is removed. Repo-local config such as `user.name`
+    still applies. `patch.dict` restores the original environment afterwards.
+    """
+    git_env = mock.patch.dict(
+        os.environ, {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+    )
+    git_env.start()
+    test.addCleanup(git_env.stop)
+    for key in list(os.environ):
+        if key in {"GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"} or key.startswith(
+            ("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")
+        ):
+            del os.environ[key]
+
+
 class ReleaseGateGitRepoTests(unittest.TestCase):
     def setUp(self) -> None:
-        # Ignore the host's global and system git config so its hooks (for
-        # example a commit-msg validator) cannot reject the fixture commits.
-        git_env = mock.patch.dict(
-            os.environ, {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
-        )
-        git_env.start()
-        self.addCleanup(git_env.stop)
+        isolate_git_config(self)
         self.temp_dir = tempfile.TemporaryDirectory()
         self.repo_path = Path(self.temp_dir.name)
         self.previous_cwd = Path.cwd()
@@ -520,7 +539,7 @@ class ReleaseGateGitRepoTests(unittest.TestCase):
         (self.repo_path / "README.md").write_text("initial\n", encoding="utf-8")
         subprocess.run(["git", "add", "README.md"], cwd=self.repo_path, check=True)
         subprocess.run(
-            ["git", "commit", "-m", "chore: Initial commit"],
+            [*GIT_WITHOUT_HOOKS, "commit", "-m", "chore: Initial commit"],
             cwd=self.repo_path,
             check=True,
         )
@@ -536,7 +555,11 @@ class ReleaseGateGitRepoTests(unittest.TestCase):
             file_path.parent.mkdir(parents=True, exist_ok=True)
             file_path.write_text(content, encoding="utf-8")
         subprocess.run(["git", "add", *files], cwd=self.repo_path, check=True)
-        subprocess.run(["git", "commit", "-m", message], cwd=self.repo_path, check=True)
+        subprocess.run(
+            [*GIT_WITHOUT_HOOKS, "commit", "-m", message],
+            cwd=self.repo_path,
+            check=True,
+        )
 
     def run_release_gate(
         self, strategy: str = release_gate.ANALYSIS_STRATEGY_ALL_COMMITS
@@ -639,16 +662,20 @@ class ReleaseGateGitRepoTests(unittest.TestCase):
     def test_last_commit_only_names_changeset_brought_in_by_a_merge(self) -> None:
         subprocess.run(["git", "tag", "v1.0.0"], cwd=self.repo_path, check=True)
         subprocess.run(
-            ["git", "checkout", "-q", "-b", "x/y"], cwd=self.repo_path, check=True
+            [*GIT_WITHOUT_HOOKS, "checkout", "-q", "-b", "x/y"],
+            cwd=self.repo_path,
+            check=True,
         )
         self.commit_files("Add changeset", {".changeset/a.md": "branch\n"})
         subprocess.run(
-            ["git", "checkout", "-q", "main"], cwd=self.repo_path, check=True
+            [*GIT_WITHOUT_HOOKS, "checkout", "-q", "main"],
+            cwd=self.repo_path,
+            check=True,
         )
         self.commit_files("Add main changeset", {".changeset/main.md": "main\n"})
         subprocess.run(
             [
-                "git",
+                *GIT_WITHOUT_HOOKS,
                 "merge",
                 "-q",
                 "--no-ff",
@@ -779,7 +806,7 @@ class ReleaseGateGitRepoTests(unittest.TestCase):
         (src_dir / "index.ts").write_text("export const x = 1;\n", encoding="utf-8")
         subprocess.run(["git", "add", "src/index.ts"], cwd=self.repo_path, check=True)
         subprocess.run(
-            ["git", "commit", "-m", "feat: Add source"],
+            [*GIT_WITHOUT_HOOKS, "commit", "-m", "feat: Add source"],
             cwd=self.repo_path,
             check=True,
         )
@@ -794,7 +821,7 @@ class ReleaseGateGitRepoTests(unittest.TestCase):
         (src_dir / "index.ts").write_text("export const x = 1;\n", encoding="utf-8")
         subprocess.run(["git", "add", "src/index.ts"], cwd=self.repo_path, check=True)
         subprocess.run(
-            ["git", "commit", "-m", "feat: Add source"],
+            [*GIT_WITHOUT_HOOKS, "commit", "-m", "feat: Add source"],
             cwd=self.repo_path,
             check=True,
         )
@@ -809,7 +836,7 @@ class ReleaseGateGitRepoTests(unittest.TestCase):
         (src_dir / "index.ts").write_text("export const x = 1;\n", encoding="utf-8")
         subprocess.run(["git", "add", "src/index.ts"], cwd=self.repo_path, check=True)
         subprocess.run(
-            ["git", "commit", "-m", "feat: Add source"],
+            [*GIT_WITHOUT_HOOKS, "commit", "-m", "feat: Add source"],
             cwd=self.repo_path,
             check=True,
         )
