@@ -27,6 +27,7 @@ class GitTaggingSharedProtocol(Protocol):
     ANALYSIS_STRATEGY_ALL_COMMITS: str
     ANALYSIS_STRATEGY_LAST_COMMIT: str
     FORCE_RELEASE_MARKER: str
+    SKIP_BUILD_MARKER: str
     VALID_ANALYSIS_STRATEGIES: set[str]
 
     def determine_bump_type(self, commits: list[str]) -> tuple[str, bool]: ...
@@ -64,6 +65,7 @@ _SHARED = cast(GitTaggingSharedProtocol, _load_shared_module())
 ANALYSIS_STRATEGY_ALL_COMMITS: str = _SHARED.ANALYSIS_STRATEGY_ALL_COMMITS
 ANALYSIS_STRATEGY_LAST_COMMIT: str = _SHARED.ANALYSIS_STRATEGY_LAST_COMMIT
 FORCE_RELEASE_MARKER: str = _SHARED.FORCE_RELEASE_MARKER
+SKIP_BUILD_MARKER: str = _SHARED.SKIP_BUILD_MARKER
 VALID_ANALYSIS_STRATEGIES: set[str] = _SHARED.VALID_ANALYSIS_STRATEGIES
 determine_bump_type = _SHARED.determine_bump_type
 find_bump_reason_commit = _SHARED.find_bump_reason_commit
@@ -84,6 +86,13 @@ ANSI_YELLOW = "\033[33m"
 ANSI_BLUE = "\033[34m"
 ANSI_MAGENTA = "\033[35m"
 ANSI_CYAN = "\033[36m"
+
+TICKET_KEYED_SUBJECT_RE = re.compile(r"^ASMA-\d+\s")
+CHANGESET_PATH_RE = re.compile(r"^\.changeset/[^/]+\.md$")
+CHANGESET_README_PATH = ".changeset/README.md"
+KEYED_SKIP_WARNING_TITLE = "Release gate skipped ticket-keyed commits"
+CHANGESET_SKIP_WARNING_TITLE = "Release gate skipped a release with pending changesets"
+MAX_LISTED_SKIPPED_SUBJECTS = 5
 
 
 def supports_color_output() -> bool:
@@ -179,6 +188,103 @@ def load_commit_messages(strategy: str, base_ref: str | None) -> list[str]:
         base_ref=base_ref,
         fallback_ref="HEAD",
     )
+
+
+def find_ticket_keyed_subjects(commits: list[str]) -> list[str]:
+    """Return subject lines that start with a ticket key instead of a commit type."""
+    subjects = [(commit.splitlines() or [""])[0].strip() for commit in commits]
+    return [subject for subject in subjects if TICKET_KEYED_SUBJECT_RE.search(subject)]
+
+
+def list_added_changesets(base_ref: str | None, strategy: str) -> list[str]:
+    """List changeset files added by the analysed commits.
+
+    With `all_commits_since_last_stable_tag` and a stable base tag, read the range
+    since that tag. Otherwise (`last_commit_only`, or no stable tag yet) read the
+    last commit only: a merge against its first parent, a root commit against the
+    empty tree. Without a tag the whole history would count every historical,
+    unconsumed changeset and the hint would never go away. Any git failure
+    (shallow clone, missing base object) yields an empty list so the hint can
+    never fail the gate.
+    """
+    if strategy == ANALYSIS_STRATEGY_ALL_COMMITS and base_ref is not None:
+        command = ["git", "diff", "--name-only", "--diff-filter=A", f"{base_ref}..HEAD"]
+    else:
+        # Not `-m --first-parent`: diff-tree ignores --first-parent, so -m would
+        # also name files the merged-into side added. Git before 2.31 rejects
+        # --diff-merges and the hint degrades to an empty list.
+        command = [
+            "git",
+            "diff-tree",
+            "--no-commit-id",
+            "--name-only",
+            "-r",
+            "--diff-filter=A",
+            "--root",
+            "--diff-merges=first-parent",
+            "HEAD",
+        ]
+
+    try:
+        added_files_raw = run_capture(command, allow_fail=True)
+    except (OSError, RuntimeError):
+        return []
+    return [
+        file_path
+        for file_path in parse_non_empty_lines(added_files_raw)
+        if CHANGESET_PATH_RE.match(file_path) and file_path != CHANGESET_README_PATH
+    ]
+
+
+def build_release_skip_warning(
+    commits: list[str],
+    should_publish: bool,
+    base_label: str,
+    added_changesets: list[str],
+) -> tuple[str, str] | None:
+    """Explain a skipped release that ticket-keyed commits or changesets expected.
+
+    Return (title, message), or None when the gate publishes, when nothing was
+    analysed, when a commit asks to skip the build, or when nothing suggests a
+    release was intended.
+    """
+    if should_publish or not commits:
+        return None
+    if any(SKIP_BUILD_MARKER in commit for commit in commits):
+        return None
+
+    keyed_subjects = find_ticket_keyed_subjects(commits)
+    if not keyed_subjects and not added_changesets:
+        return None
+
+    lines = [f"No release-worthy commit since {base_label}; nothing will be published."]
+    if keyed_subjects:
+        lines.append("Ticket-keyed commits without a conventional type:")
+        lines.extend(
+            f"- {subject}" for subject in keyed_subjects[:MAX_LISTED_SKIPPED_SUBJECTS]
+        )
+        hidden_count = len(keyed_subjects) - MAX_LISTED_SKIPPED_SUBJECTS
+        if hidden_count > 0:
+            lines.append(f"- and {hidden_count} more")
+    if added_changesets:
+        lines.append(f"Pending changesets: {', '.join(added_changesets)}")
+    lines.append(
+        "To release, use a conventional subject such as "
+        "'fix: ASMA-1234 <Summary>' (asma git commit writes one) "
+        f"or add {FORCE_RELEASE_MARKER} to the commit message."
+    )
+    title = KEYED_SKIP_WARNING_TITLE if keyed_subjects else CHANGESET_SKIP_WARNING_TITLE
+    return title, "\n".join(lines)
+
+
+def format_warning_annotation(title: str, message: str) -> str:
+    """Format a GitHub Actions warning annotation with escaped values."""
+
+    def escape(value: str) -> str:
+        return value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+    escaped_title = escape(title).replace(":", "%3A").replace(",", "%2C")
+    return f"::warning title={escaped_title}::{escape(message)}"
 
 
 def cmd_check_path_changes(args: argparse.Namespace) -> None:
@@ -307,6 +413,19 @@ def cmd_release_gate(args: argparse.Namespace) -> None:
         "Stop early: no release-worthy commit messages found",
         color=ANSI_RED,
     )
+
+    # Only the no-release path reaches this point, so a release never pays for
+    # the extra git call.
+    added_changesets = list_added_changesets(base_ref, args.strategy)
+    skip_warning = build_release_skip_warning(
+        commits,
+        should_publish,
+        base_ref or "repository start",
+        added_changesets,
+    )
+    if skip_warning:
+        title, message = skip_warning
+        print(format_warning_annotation(title, message))
 
 
 def build_parser() -> argparse.ArgumentParser:
