@@ -44,6 +44,13 @@ git_tagging_shared = load_module("git_tagging_shared", "git_tagging_shared.py")
 
 class GitRepoTestCase(unittest.TestCase):
     def setUp(self) -> None:
+        # Ignore the host's global and system git config so its hooks (for
+        # example a commit-msg validator) cannot reject the fixture commits.
+        git_env = mock.patch.dict(
+            os.environ, {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+        )
+        git_env.start()
+        self.addCleanup(git_env.stop)
         self.temp_dir = tempfile.TemporaryDirectory()
         self.repo_path = Path(self.temp_dir.name)
         self.previous_cwd = Path.cwd()
