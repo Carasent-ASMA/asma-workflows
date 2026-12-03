@@ -168,13 +168,14 @@ The release-triggering rules are:
 - breaking change regex: `^[a-z]+!(\([^)]*\))?:`
 - feature regex: `^feat(\([^)]*\))?:`
 - patch regex: `^(fix|perf|style|refactor|chore)(\([^)]*\))?:`
+- docs regex: `^docs(\([^)]*\))?:`
 
 That means:
 
 - any `type!:` or `type(scope)!:` becomes `major`
 - `feat:` becomes `minor`
-- `fix:`, `perf:`, `style:`, `refactor:`, and `chore:` become `patch`
-- `docs`, `test`, `ci`, and `build` do not trigger a release by default unless marked as breaking with `!`
+- `fix:`, `perf:`, `style:`, `refactor:`, `chore:` and `docs:` become `patch`
+- `test`, `ci`, and `build` do not trigger a release by default unless marked as breaking with `!`
 
 Severity order is:
 
@@ -202,7 +203,26 @@ Examples with the current policy:
 - `style: Update tailwind classes` -> `patch`
 - `refactor: Simplify cache invalidation` -> `patch`
 - `chore: Refresh generated assets` -> `patch`
-- `docs: Update release guide` -> no release by default
+- `docs: Update release guide` -> `patch`
+- `ASMA-1234 Fix the thing` -> no release (no conventional type)
+
+#### Skip warning
+
+When the gate stops without a release, it prints one GitHub Actions warning
+annotation (`::warning title=Release gate skipped ticket-keyed commits::…`) if a
+release was probably intended:
+
+- an analysed commit subject starts with a ticket key (`^ASMA-\d+\s`), or
+- with `all_commits_since_last_stable_tag` and a stable tag, a `.changeset/*.md`
+  file other than `.changeset/README.md` was added since that tag.
+
+The warning lists at most five keyed subjects (then "and N more"), names the
+pending changesets and points to the remedy: a conventional subject such as
+`fix: ASMA-1234 <Summary>` (what `asma git commit` writes) or `--force-release`.
+No warning appears when the gate releases, when there are no commits, or when a
+commit carries `[skip build]`. The warning never changes the outputs, the bump
+decision or the exit code, and a failing `git diff` simply drops the changeset
+hint. The release path runs no extra git command.
 
 ### 2. Version Resolution
 
