@@ -112,7 +112,6 @@ asma-workflows/
 │       └── scaffold-doctor.yml
 ├── scripts/
 │   └── prBitbucketScripts/    # Bitbucket pipeline scripts
-├── bitbucket-pipelines.yml    # Bitbucket pipeline configuration
 └── readme.md
 ```
 
