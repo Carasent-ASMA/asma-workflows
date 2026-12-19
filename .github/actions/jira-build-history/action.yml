@@ -105,21 +105,21 @@ runs:
               command=(
                   python "$GITHUB_ACTION_PATH/../../scripts/jira_build_history.py"
                   publish
-                  --service-name '${{ inputs.service-name }}'
-                  --version '${{ inputs.version }}'
-                  --release-kind '${{ inputs.release-kind }}'
-                  --family '${{ inputs.family }}'
-                  --workflow-name '${{ inputs.workflow-name }}'
-                  --workflow-file '${{ inputs.workflow-file }}'
-                  --repository '${{ inputs.repository }}'
-                  --server-url '${{ inputs.server-url }}'
-                  --run-id '${{ inputs.run-id }}'
-                  --run-attempt '${{ inputs.run-attempt }}'
-                  --event-name '${{ inputs.event-name }}'
-                  --ref-name '${{ inputs.ref-name }}'
-                  --commit-sha '${{ inputs.commit-sha }}'
+                  --service-name "$SERVICE_NAME"
+                  --version "$BUILD_VERSION"
+                  --release-kind "$RELEASE_KIND"
+                  --family "$WORKFLOW_FAMILY"
+                  --workflow-name "$WORKFLOW_NAME"
+                  --workflow-file "$WORKFLOW_FILE"
+                  --repository "$REPOSITORY"
+                  --server-url "$SERVER_URL"
+                  --run-id "$RUN_ID"
+                  --run-attempt "$RUN_ATTEMPT"
+                  --event-name "$EVENT_NAME"
+                  --ref-name "$REF_NAME"
+                  --commit-sha "$COMMIT_SHA"
                   --job-results "$JOB_RESULTS"
-                  --status '${{ inputs.status }}'
+                  --status "$BUILD_STATUS"
               )
 
               if [ -n "$JIRA_KEY" ]; then
@@ -153,7 +153,11 @@ runs:
               "${command[@]}"
           env:
               ARTIFACT_URL: ${{ inputs.artifact-url }}
+              BUILD_STATUS: ${{ inputs.status }}
+              BUILD_VERSION: ${{ inputs.version }}
               COMMIT_MESSAGE: ${{ inputs.commit-message }}
+              COMMIT_SHA: ${{ inputs.commit-sha }}
+              EVENT_NAME: ${{ inputs.event-name }}
               GIT_TAG: ${{ inputs.git-tag }}
               IMAGE_REF: ${{ inputs.image-ref }}
               JIRA_KEY: ${{ inputs.jira-key }}
@@ -162,3 +166,12 @@ runs:
               PR_TITLE: ${{ inputs.pr-title }}
               RECORDED_AT_UTC: ${{ inputs.recorded-at-utc }}
               REF_NAME: ${{ inputs.ref-name }}
+              RELEASE_KIND: ${{ inputs.release-kind }}
+              REPOSITORY: ${{ inputs.repository }}
+              RUN_ATTEMPT: ${{ inputs.run-attempt }}
+              RUN_ID: ${{ inputs.run-id }}
+              SERVER_URL: ${{ inputs.server-url }}
+              SERVICE_NAME: ${{ inputs.service-name }}
+              WORKFLOW_FAMILY: ${{ inputs.family }}
+              WORKFLOW_FILE: ${{ inputs.workflow-file }}
+              WORKFLOW_NAME: ${{ inputs.workflow-name }}
